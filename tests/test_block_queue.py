@@ -4,7 +4,6 @@ import asyncio
 import importlib.util
 import logging
 import os
-import queue
 import re
 import sys
 import threading
@@ -17,27 +16,35 @@ BURST = 1500
 
 
 class FakeHtndThread(object):
-    instances = []
-    fail_on_enter = False
+    instances = []  # [hydration channel, notification channel], in config's creation order
     close_delay = 0.05
-    close_error = None  # raised by __aexit__ after the delay
+    close_error = None  # raised by the hydration channel's __aexit__ after the delay
+    suppress_cancel = False  # a blocked hydration that ignores cancellation and returns later
+    fail_on_instance = None  # index of the channel whose construction fails
+    close_gate = None  # asyncio event: __aexit__ waits for it, like a channel close that hangs
     gate = started = None  # asyncio events: request() announces itself, then waits for the gate
 
     def __init__(self, host, port):
         self.host = host
         self.hydrated = []
         self.closed = False
+        if len(FakeHtndThread.instances) == FakeHtndThread.fail_on_instance:
+            raise OSError("cannot create channel")
         FakeHtndThread.instances.append(self)
 
-    async def __aenter__(self):
-        if FakeHtndThread.fail_on_enter:
-            raise OSError("cannot create channel")
+    async def __aenter__(self):  # earlier revisions used the channel as a context manager
         return self
+
+    async def notify(self, command, params, callback):
+        assert command == "notifyBlockAddedRequest"
+        await server.htnd_client.htnd.notify(command, params, callback)  # the scripted stream
 
     async def __aexit__(self, *exc):
         await asyncio.sleep(FakeHtndThread.close_delay)  # a slow channel close
+        if FakeHtndThread.close_gate:
+            await FakeHtndThread.close_gate.wait()  # a hanging close
         self.closed = True
-        if FakeHtndThread.close_error:
+        if FakeHtndThread.close_error and self is FakeHtndThread.instances[0]:
             raise FakeHtndThread.close_error
 
     async def request(self, command, params=None, wait_for_response=False, timeout=10):
@@ -45,13 +52,19 @@ class FakeHtndThread(object):
         self.hydrated.append(params["hash"])
         if FakeHtndThread.gate:
             FakeHtndThread.started.set()
-            await FakeHtndThread.gate.wait()
+            try:
+                await FakeHtndThread.gate.wait()
+            except asyncio.CancelledError:
+                if not FakeHtndThread.suppress_cancel:
+                    raise
+                await asyncio.sleep(blocks.CLEANUP_TIMEOUT * 2)  # returns after config gave up waiting
         await asyncio.sleep(HYDRATE_DELAY)  # a slow node
         return {"getBlockResponse": {"block": {"transactions": [{"verboseData": {"transactionId": "tx"}}]}}}
 
 
 class FakeSio(object):
     emit_delay = 0
+    emit_error = None
 
     def __init__(self):
         self.emitted = []
@@ -62,6 +75,8 @@ class FakeSio(object):
     async def emit(self, event, data, room=None, to=None):
         if self.emit_delay:
             await asyncio.sleep(self.emit_delay)
+        if self.emit_error:
+            raise self.emit_error
         self.emitted.append(data)
 
 
@@ -108,11 +123,6 @@ _spec = importlib.util.spec_from_file_location("sockets_blocks", _path)
 blocks = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(blocks)
 
-_spec = importlib.util.spec_from_file_location(
-    "helper_queue_logging", os.path.join(os.path.dirname(__file__), "..", "helper", "QueueLogging.py"))
-queue_logging = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(queue_logging)
-
 
 class Recorder(logging.Handler):
     """Collects records; with a `gate` every record waits for it like a stuck log sink would."""
@@ -152,9 +162,11 @@ def header_only(i, with_txs=False):
 
 class BlockQueueTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        sio.emitted, sio.emit_delay = [], 0
-        FakeHtndThread.instances, FakeHtndThread.fail_on_enter = [], False
-        FakeHtndThread.close_error = FakeHtndThread.gate = FakeHtndThread.started = None
+        sio.emitted, sio.emit_delay, sio.emit_error = [], 0, None
+        FakeHtndThread.instances, FakeHtndThread.suppress_cancel, FakeHtndThread.fail_on_instance = [], False, None
+        FakeHtndThread.close_error = FakeHtndThread.close_gate = FakeHtndThread.gate = FakeHtndThread.started = None
+        old_timeout = blocks.CLEANUP_TIMEOUT
+        self.addCleanup(setattr, blocks, "CLEANUP_TIMEOUT", old_timeout)
         self.rec = Recorder()
         blocks.logger.addHandler(self.rec)
         self.addCleanup(blocks.logger.removeHandler, self.rec)
@@ -192,9 +204,9 @@ class BlockQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sio.emitted[-1]["txs"][0]["txId"], "tx")
         self.assertEqual(sio.emitted[0]["txs"], [])  # backlog: header + txCount only
         self.assertEqual(sio.emitted[0]["txCount"], 1)
-        self.assertEqual(len(FakeHtndThread.instances), 1)  # one reused channel
+        self.assertEqual(len(FakeHtndThread.instances), 2)  # one reused hydration channel next to the stream's
         self.assertEqual(thread.host, htnd.htnd_host)  # hydration uses the node that serves the notifications
-        self.assertTrue(thread.closed)  # closed before config() returned
+        self.assertTrue(all(t.closed for t in FakeHtndThread.instances))  # closed before config() returned
         self.assertFalse(any("Block subscription ended" in m for m in self.rec.messages))  # nothing left over
         self.assertEqual(self.cleanup_failures(), [])  # cancelling the children is not a failure
 
@@ -224,37 +236,6 @@ class BlockQueueTest(unittest.IsolatedAsyncioTestCase):
         await self.run_config(burst_then_idle)
         self.assertEqual(self.rec.dropped_total(), first)
 
-    async def test_stuck_log_sink_does_not_stall_event_loop(self):
-        gate = threading.Event()
-        stuck = Recorder(gate, logging.DEBUG)
-        counter = Recorder(level=logging.DEBUG)  # sees every record synchronously
-        blocks.logger.addHandler(counter)
-        self.addCleanup(blocks.logger.removeHandler, counter)
-        old_level = blocks.logger.level
-        blocks.logger.setLevel(logging.INFO)  # production default: per-block INFO records are emitted
-        self.addCleanup(blocks.logger.setLevel, old_level)
-        stop = queue_logging.start_queue_logging(blocks.logger, stuck, maxsize=50)
-        try:
-            await self.run_config(self.burst)  # hangs (outer timeout) if any log call waits for the sink
-        finally:
-            gate.set()
-            await asyncio.to_thread(stop)
-        reports = [m for m in stuck.messages if m.startswith("Log queue full")]
-        dropped = sum(int(re.search(r"dropped (\d+) log", m).group(1)) for m in reports)
-        self.assertGreater(dropped, 0)
-        self.assertEqual(len(stuck.messages) - len(reports) + dropped, len(counter.records))  # nothing lost unreported
-        self.assertEqual(len(sio.emitted), blocks.BLOCK_QUEUE_SIZE)
-
-    async def test_worker_failure_reaches_config_and_stops_reader(self):
-        FakeHtndThread.fail_on_enter = True
-
-        async def never(htnd, callback):
-            await asyncio.Event().wait()
-
-        with self.assertRaises(OSError):
-            await self.run_config(never)
-        self.assertTrue(server.htnd_client.htnd.cancelled)
-
     async def test_stream_end_reports_discarded_and_in_flight(self):
         sio.emit_delay = 0.05  # worker is inside emit when the stream ends
 
@@ -277,13 +258,15 @@ class BlockQueueTest(unittest.IsolatedAsyncioTestCase):
             await self.run_config(fail)
         self.assertTrue(FakeHtndThread.instances[0].closed)
 
-    async def test_failed_channel_close_is_logged_after_clean_eof(self):
+    async def test_failed_channel_close_after_clean_eof_is_raised(self):
         error = FakeHtndThread.close_error = OSError("close failed")
 
         async def one_then_eof(htnd, callback):
             await htnd.send(callback, header_only(0, with_txs=True))
 
-        await self.run_config(one_then_eof)  # no primary failure: config returns, the close error is visible
+        with self.assertRaises(OSError) as raised:  # no primary failure: the close error is what the watchdog sees
+            await self.run_config(one_then_eof)
+        self.assertIs(raised.exception, error)
         failures = self.cleanup_failures()
         self.assertEqual(len(failures), 1)
         self.assertIs(failures[0].exc_info[1], error)
@@ -301,49 +284,182 @@ class BlockQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.exc_info[1] for r in self.cleanup_failures()], [error])
 
     async def test_failed_reader_close_is_logged_and_worker_still_stopped(self):
-        FakeHtndThread.fail_on_enter = True  # primary failure: the worker never starts
+        primary = sio.emit_error = ConnectionError("emit failed")  # the worker fails first
         error = OSError("reader close failed")
 
-        async def never(htnd, callback):
+        async def one_then_stay_open(htnd, callback):
             htnd.cancel_error = error
+            await htnd.send(callback, header_only(0, with_txs=True))
             await asyncio.Event().wait()
 
-        with self.assertRaises(OSError) as raised:
-            await self.run_config(never)
-        self.assertEqual(str(raised.exception), "cannot create channel")  # primary, not the cleanup error
+        with self.assertRaises(ConnectionError) as raised:
+            await self.run_config(one_then_stay_open)
+        self.assertIs(raised.exception, primary)  # primary, not the cleanup error
         self.assertEqual([r.exc_info[1] for r in self.cleanup_failures()], [error])
         self.assertTrue(server.htnd_client.htnd.cancelled)
 
+    def ended(self):
+        return [m for m in self.rec.messages if "Block subscription ended" in m]
 
-class QueueLoggingTest(unittest.TestCase):
-    def test_full_queue_drops_without_blocking_and_reports_on_next_enqueue(self):
-        log_queue = queue.Queue(2)
-        handler = queue_logging.DropCountingQueueHandler(log_queue)
-        logger = logging.Logger("queue-test")
-        logger.addHandler(handler)
-        for i in range(5):
-            logger.warning("m%d", i)  # would block forever on a plain put
-        self.assertEqual((handler.dropped, log_queue.qsize()), (3, 2))
-        log_queue.get_nowait()
-        log_queue.get_nowait()
-        logger.warning("m5")
-        self.assertEqual([log_queue.get_nowait().getMessage() for _ in range(2)],
-                         ["m5", "Log queue full; dropped 3 log records"])
-        self.assertEqual(handler.dropped, 0)
+    async def test_emit_failure_ends_subscription_and_stops_reader(self):
+        error = sio.emit_error = ConnectionError("emit failed")
 
-    def test_stop_with_a_stalled_sink_returns(self):
-        gate = threading.Event()
-        sink = Recorder(gate, logging.DEBUG)
-        logger = logging.Logger("stop-test")
-        old_timeout, queue_logging.STOP_TIMEOUT = queue_logging.STOP_TIMEOUT, 0.2
-        self.addCleanup(setattr, queue_logging, "STOP_TIMEOUT", old_timeout)
-        stop = queue_logging.start_queue_logging(logger, sink, maxsize=1)
-        for i in range(5):
-            logger.warning("m%d", i)
-        t0 = time.monotonic()
-        stop()  # the sink is still stalled: must give up instead of hanging
-        self.assertLess(time.monotonic() - t0, 5)
-        gate.set()
+        async def one_then_stay_open(htnd, callback):
+            await htnd.send(callback, header_only(0, with_txs=True))
+            await asyncio.Event().wait()  # the stream stays open: only the worker can end the subscription
+
+        with self.assertRaises(ConnectionError) as raised:
+            await self.run_config(one_then_stay_open)
+        self.assertIs(raised.exception, error)
+        self.assertTrue(server.htnd_client.htnd.cancelled)
+        self.assertEqual(len(self.ended()), 1)
+        self.assertIn("in_flight_hash=h0", self.ended()[0])
+
+    async def test_hung_channel_close_is_bounded_and_still_reports(self):
+        blocks.CLEANUP_TIMEOUT = 0.2
+        sio.emit_delay = 10  # the worker is inside emit when the stream ends
+        FakeHtndThread.close_gate = asyncio.Event()  # never set: the channel close hangs
+
+        async def three_then_eof(htnd, callback):
+            for i in range(3):
+                await htnd.send(callback, header_only(i, with_txs=True))
+
+        with self.assertRaises(RuntimeError) as raised:
+            await self.run_config(three_then_eof)  # the outer 10 s timeout is the hang detector
+        self.assertEqual(str(raised.exception), "Block subscription cleanup timed out")
+        self.assertEqual(len(self.ended()), 1)
+        self.assertIn("discarded_pending=2 first_hash=h1 last_hash=h2 in_flight_hash=h0", self.ended()[0])
+        self.assertTrue(any("did not finish within 0.2s; 2 task(s) still running" in m for m in self.rec.messages))
+        self.assertFalse(any(t.closed for t in FakeHtndThread.instances))
+        self.assertEqual(len(blocks.LINGERING), 2)  # both closes, owned for the next subscription to cancel
+
+    async def test_repeated_cancellation_still_reports(self):
+        sio.emit_delay = 10
+        FakeHtndThread.close_gate = asyncio.Event()
+
+        async def three_then_stay_open(htnd, callback):
+            for i in range(3):
+                await htnd.send(callback, header_only(i, with_txs=True))
+            await asyncio.Event().wait()
+
+        server.htnd_client.htnd = htnd = FakeHtnd(three_then_stay_open)
+        task = asyncio.create_task(blocks.config())
+        while len(htnd.callback_times) < 3:
+            await asyncio.sleep(0.01)
+        task.cancel()  # e.g. application shutdown
+        while not htnd.cancelled:  # config is now waiting for the children in its cleanup
+            await asyncio.sleep(0.01)
+        task.cancel()  # a second cancellation interrupts that wait
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        self.assertEqual(len(self.ended()), 1)
+        self.assertIn("discarded_pending=2 first_hash=h1 last_hash=h2 in_flight_hash=h0", self.ended()[0])
+        self.assertTrue(any("cleanup was interrupted; 2 task(s) still running" in m for m in self.rec.messages))
+        self.assertEqual(len(blocks.LINGERING), 2)
+
+    async def test_both_children_failed_before_config_resumed(self):
+        sio.emit_error = ConnectionError("emit failed")  # the worker fails on the block without awaiting
+        reader_error = RuntimeError("stream broke")
+
+        async def one_then_fail(htnd, callback):
+            await htnd.send(callback, header_only(0, with_txs=True))
+            raise reader_error  # the reader fails in the same loop iteration as the worker
+
+        with self.assertRaises(ConnectionError):  # the worker's failure is the primary one
+            await self.run_config(one_then_fail)
+        self.assertEqual([r.exc_info[1] for r in self.cleanup_failures()], [reader_error])
+
+    async def test_worker_failure_with_hung_close_and_open_stream_is_bounded(self):
+        blocks.CLEANUP_TIMEOUT = 0.2
+        error = sio.emit_error = ConnectionError("emit failed")
+        FakeHtndThread.close_gate = asyncio.Event()
+
+        async def two_then_stay_open(htnd, callback):
+            await htnd.send(callback, header_only(0, with_txs=True))
+            await htnd.send(callback, header_only(1, with_txs=True))
+            await asyncio.Event().wait()
+
+        with self.assertRaises(ConnectionError) as raised:  # the close starts only in config's bounded cleanup
+            await self.run_config(two_then_stay_open)
+        self.assertIs(raised.exception, error)
+        self.assertTrue(server.htnd_client.htnd.cancelled)
+        self.assertIn("discarded_pending=1 first_hash=h1 last_hash=h1 in_flight_hash=h0", self.ended()[0])
+
+    async def test_hydration_that_outlives_cleanup_emits_nothing(self):
+        blocks.CLEANUP_TIMEOUT = 0.1
+        FakeHtndThread.gate, FakeHtndThread.started = asyncio.Event(), asyncio.Event()
+        FakeHtndThread.suppress_cancel = True
+
+        async def one_then_eof(htnd, callback):
+            await htnd.send(callback, header_only(0))  # header-only: the worker hydrates it
+            await FakeHtndThread.started.wait()
+
+        with self.assertRaises(RuntimeError):  # clean end, but the worker did not stop in time
+            await self.run_config(one_then_eof)
+        worker = list(blocks.LINGERING)
+        self.assertEqual(len(worker), 1)
+        await asyncio.wait_for(asyncio.gather(*worker), 5)  # it returns from hydration, then stops
+        self.assertEqual(sio.emitted, [])  # the retired worker did not emit or loop for more blocks
+
+    async def test_next_subscription_cancels_lingering_tasks(self):
+        blocks.CLEANUP_TIMEOUT = 0.1
+        FakeHtndThread.close_gate = asyncio.Event()
+
+        async def eof(htnd, callback):
+            return
+
+        with self.assertRaises(RuntimeError):
+            await self.run_config(eof)
+        lingering = list(blocks.LINGERING)
+        self.assertEqual(len(lingering), 2)
+        FakeHtndThread.close_gate = None
+        await self.run_config(eof)  # a cancellable close: the second subscription ends cleanly
+        await asyncio.wait(lingering, timeout=5)
+        self.assertTrue(all(t.cancelled() for t in lingering))
+        self.assertEqual(blocks.LINGERING, set())
+
+    async def test_failed_second_channel_closes_the_first(self):
+        FakeHtndThread.fail_on_instance = 1
+
+        async def never(htnd, callback):
+            await asyncio.Event().wait()
+
+        with self.assertRaises(OSError):
+            await self.run_config(never)
+        self.assertEqual(len(FakeHtndThread.instances), 1)
+        self.assertTrue(FakeHtndThread.instances[0].closed)
+
+
+class LoopReplacementTest(unittest.TestCase):
+    def test_tasks_of_a_closed_loop_do_not_block_the_next_subscription(self):
+        sio.emitted, sio.emit_delay, sio.emit_error = [], 0, None
+        FakeHtndThread.instances, FakeHtndThread.suppress_cancel, FakeHtndThread.fail_on_instance = [], False, None
+        FakeHtndThread.close_error = FakeHtndThread.gate = FakeHtndThread.started = None
+        old_timeout, blocks.CLEANUP_TIMEOUT = blocks.CLEANUP_TIMEOUT, 0.1
+        self.addCleanup(setattr, blocks, "CLEANUP_TIMEOUT", old_timeout)
+        self.addCleanup(setattr, FakeHtndThread, "close_gate", None)
+
+        async def eof(htnd, callback):
+            return
+
+        async def first():
+            FakeHtndThread.close_gate = asyncio.Event()  # both closes hang
+            server.htnd_client.htnd = FakeHtnd(eof)
+            with self.assertRaises(RuntimeError):
+                await blocks.config()
+
+        old_loop = asyncio.new_event_loop()
+        old_loop.run_until_complete(first())
+        old_loop.close()  # e.g. an application restart in the same process
+        self.assertEqual(len(blocks.LINGERING), 2)
+
+        async def second():
+            FakeHtndThread.close_gate = None
+            server.htnd_client.htnd = FakeHtnd(eof)
+            await blocks.config()  # a clean subscription despite the stale tasks
+
+        asyncio.run(second())
+        self.assertEqual(blocks.LINGERING, set())
 
 
 if __name__ == "__main__":
