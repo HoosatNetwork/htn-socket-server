@@ -27,7 +27,7 @@ socket_app = socketio.ASGIApp(sio)
 app = FastAPI(
     title="Htnd REST-API server",
     description="This server is to communicate with hoosat network via REST-API",
-    version=os.getenv("VERSION", "tbd"),
+    version=os.getenv("VERSION") or "tbd",  # an empty VERSION counts as not set
     contact={
         "name": "lAmeR1"
     },

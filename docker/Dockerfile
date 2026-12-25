@@ -4,9 +4,8 @@ ARG REPO_DIR
 
 EXPOSE 8001
 
-ENV HTND_HOST_1=n.seeder1.kaspad.net:16110
 ENV SQL_URI=postgresql+asyncpg://postgres:password@postgresql:5432/postgres
-ARG version
+ARG version=tbd
 ENV VERSION=$version
 
 RUN apk --no-cache add \
